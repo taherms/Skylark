@@ -1,7 +1,7 @@
 {
   "name": "Skylark Weather",
   "short_name": "Skylark",
-  "description": "A friendly, animated weather companion — current conditions, feels-like, air quality, 24-hour trends, and what to wear today.",
+  "description": "A friendly, animated weather companion — current conditions, official alerts, air quality, 48-hour trends, aurora outlook, and what to wear today.",
   "start_url": "./index.html",
   "scope": "./",
   "id": "./",
