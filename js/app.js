@@ -17,13 +17,21 @@ const state = {
   chartConfig: null,
   lastResults: [],
   lastRefresh: 0,
+  isDemo: false,
+  loadInFlight: false,
+  lastAttemptAt: 0,
+  refreshFailures: 0,
 };
 
 let dom = {};
 let toastTimer = null;
 let searchDebounceTimer = null;
 let deferredInstallPrompt = null;
+let loadSeq = 0;    // increments per loadLocation call; stale loads check it and bail
+let suggestSeq = 0; // same idea for search suggestions
 const AUTO_REFRESH_MS = 2 * 60 * 1000;
+const FETCH_TIMEOUT_MS = 10000;
+const REFRESH_BACKOFF_MAX_MS = 15 * 60 * 1000;
 
 /* ---------------------------------------------------------------------- */
 /* Lookup tables                                                          */
@@ -78,6 +86,12 @@ function emojiFor(category, isDay) {
 
 const COMPASS = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
 function degToCompass(deg) { return COMPASS[Math.round(((deg % 360) + 360) % 360 / 22.5) % 16]; }
+
+// Every string that came from the user or a third-party API goes through this
+// before it reaches innerHTML (search results, alert text).
+function escapeHtml(str) {
+  return String(str).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
 
 // Open-Meteo's moon_phase is a 0..1 fraction of the synodic month (0/1 = new, 0.5 = full).
 function moonPhaseInfo(fraction) {
@@ -134,6 +148,18 @@ function findNowIndex(times, currentTimeStr) {
 /* Networking                                                             */
 /* ---------------------------------------------------------------------- */
 
+// Every network call gets a deadline: without one, a hanging request leaves
+// the loading state (or a silent refresh) stuck forever.
+async function fetchWithTimeout(url, options = {}, timeoutMs = FETCH_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function fetchWeather(lat, lon) {
   const params = new URLSearchParams({
     latitude: lat, longitude: lon,
@@ -144,7 +170,7 @@ async function fetchWeather(lat, lon) {
     daily: ['temperature_2m_max', 'temperature_2m_min', 'uv_index_max', 'precipitation_probability_max', 'precipitation_sum', 'sunrise', 'sunset', 'moonrise', 'moonset', 'moon_phase'].join(','),
     timezone: 'auto', forecast_days: '3', wind_speed_unit: 'kmh',
   });
-  const res = await fetch(`https://api.open-meteo.com/v1/forecast?${params.toString()}`);
+  const res = await fetchWithTimeout(`https://api.open-meteo.com/v1/forecast?${params.toString()}`);
   if (!res.ok) throw new Error('weather_fetch_failed');
   return res.json();
 }
@@ -156,7 +182,7 @@ async function fetchAQI(lat, lon) {
     hourly: 'us_aqi',
     timezone: 'auto', forecast_days: '3',
   });
-  const res = await fetch(`https://air-quality-api.open-meteo.com/v1/air-quality?${params.toString()}`);
+  const res = await fetchWithTimeout(`https://air-quality-api.open-meteo.com/v1/air-quality?${params.toString()}`);
   if (!res.ok) throw new Error('aqi_fetch_failed');
   return res.json();
 }
@@ -164,7 +190,7 @@ async function fetchAQI(lat, lon) {
 // NOAA SWPC planetary Kp: observed + forecast in 3-hour UTC blocks, ~3 days ahead.
 // Normalised to [{ t: epoch ms (block start), kp, predicted }].
 async function fetchKp() {
-  const res = await fetch('https://services.swpc.noaa.gov/products/noaa-planetary-k-index-forecast.json');
+  const res = await fetchWithTimeout('https://services.swpc.noaa.gov/products/noaa-planetary-k-index-forecast.json');
   if (!res.ok) throw new Error('kp_fetch_failed');
   const raw = await res.json();
   // Older versions of this product were an array of arrays with a header row.
@@ -190,7 +216,7 @@ function inAlertCoverage(lat, lon) {
 const NWS_LEVEL = { Extreme: 'red', Severe: 'orange', Moderate: 'yellow', Minor: 'info', Unknown: 'info' };
 
 async function fetchNwsAlerts(lat, lon) {
-  const res = await fetch(`https://api.weather.gov/alerts/active?status=actual&point=${lat.toFixed(4)},${lon.toFixed(4)}`);
+  const res = await fetchWithTimeout(`https://api.weather.gov/alerts/active?status=actual&point=${lat.toFixed(4)},${lon.toFixed(4)}`);
   if (res.status === 400 || res.status === 404) return []; // point outside NWS coverage
   if (!res.ok) throw new Error('nws_alerts_failed');
   const data = await res.json();
@@ -211,7 +237,7 @@ async function fetchEcccAlerts(lat, lon) {
   // A tiny bbox around the point returns every alert region polygon that covers it.
   const d = 0.01;
   const params = new URLSearchParams({ f: 'json', limit: '50', bbox: [lon - d, lat - d, lon + d, lat + d].join(',') });
-  const res = await fetch(`https://api.weather.gc.ca/collections/weather-alerts/items?${params.toString()}`);
+  const res = await fetchWithTimeout(`https://api.weather.gc.ca/collections/weather-alerts/items?${params.toString()}`);
   if (!res.ok) throw new Error('eccc_alerts_failed');
   const data = await res.json();
   const now = Date.now();
@@ -410,14 +436,14 @@ async function geocodeSearch(name) {
   }
 
   const params = new URLSearchParams({ name, count: '8', language: 'en', format: 'json' });
-  const res = await fetch(`https://geocoding-api.open-meteo.com/v1/search?${params.toString()}`);
+  const res = await fetchWithTimeout(`https://geocoding-api.open-meteo.com/v1/search?${params.toString()}`);
   if (!res.ok) throw new Error('geocode_failed');
   const data = await res.json();
   return data.results || [];
 }
 
 async function reverseGeocodeLabel(lat, lon) {
-  const res = await fetch(`https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${lat}&longitude=${lon}&localityLanguage=en`);
+  const res = await fetchWithTimeout(`https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${lat}&longitude=${lon}&localityLanguage=en`);
   if (!res.ok) throw new Error('reverse_failed');
   const data = await res.json();
   const city = data.city || data.locality || data.principalSubdivision;
@@ -435,6 +461,13 @@ function formatPlaceLabel(r) {
 
 function loadDemoWeatherPreset(modeId, label) {
   const preset = DEMO_WEATHER_PRESETS.find((item) => item.id === modeId) || DEMO_WEATHER_PRESETS[0];
+  // Demo data must not be overwritten by the auto-refresh loop (which would
+  // otherwise fetch real weather for lat/lon 0,0 after two minutes), and any
+  // real load still in flight is superseded.
+  loadSeq++;
+  state.loadInFlight = false;
+  state.isDemo = true;
+  state.refreshFailures = 0;
   const payload = makeDemoWeatherPayload(preset);
   state.lat = 0;
   state.lon = 0;
@@ -514,6 +547,13 @@ function setLocateBusy(busy) { dom.locateBtn.classList.toggle('is-busy', busy); 
 
 async function loadLocation(lat, lon, label, options = {}) {
   const { silent = false, refreshOnly = false } = options;
+  // A newer load (city search, GPS, retry) supersedes any load still in
+  // flight: the older one checks its sequence number after awaiting and
+  // discards its result instead of overwriting the newer location.
+  const seq = ++loadSeq;
+  state.loadInFlight = true;
+  state.lastAttemptAt = Date.now();
+  state.isDemo = false;
   if (!silent) {
     showState('loading');
     dom.loadingTitle.textContent = 'Finding your sky…';
@@ -524,6 +564,7 @@ async function loadLocation(lat, lon, label, options = {}) {
     const kpPromise = fetchKp().catch(() => null);
     const alertsPromise = fetchAlerts(lat, lon).catch(() => null);
     const [weatherData, aqiData, kpData, alerts] = await Promise.all([weatherPromise, aqiPromise, kpPromise, alertsPromise]);
+    if (seq !== loadSeq) return; // superseded while fetching
     if (!refreshOnly) { state.selectedTime = null; state.openAlerts.clear(); }
     // On a refresh, a failed alerts fetch keeps the last list rather than hiding active warnings.
     if (alerts || !refreshOnly) state.alerts = alerts || [];
@@ -531,16 +572,22 @@ async function loadLocation(lat, lon, label, options = {}) {
     state.rawWeather = weatherData; state.rawAqi = aqiData;
     // Keep the last good Kp forecast if only this refresh's fetch failed.
     if (kpData || !refreshOnly) state.rawKp = kpData;
+    const recovered = state.refreshFailures > 0;
+    state.refreshFailures = 0;
     state.lastRefresh = Date.now();
     // Reveal the hourly section before rendering into it — see the note in
     // loadDemoWeatherPreset for why the order matters for the chart canvas.
     if (!silent && !refreshOnly) showState('content');
     render();
+    if (recovered && silent) toast('Back online — weather updated.');
     if (!state.rawWeather || !state.rawWeather.current) return;
     scheduleAutoRefresh();
   } catch (err) {
+    if (seq !== loadSeq) return; // superseded; the newer load owns the UI now
+    state.refreshFailures += 1;
     if (silent) {
-      toast('Weather refresh failed — trying again soon.');
+      // Toast once, then retry quietly on the backoff schedule below.
+      if (state.refreshFailures === 1) toast('Weather refresh failed — trying again soon.');
       return;
     }
     showNotice({
@@ -549,18 +596,27 @@ async function loadLocation(lat, lon, label, options = {}) {
       actionLabel: 'Try again',
       action: () => loadLocation(lat, lon, label),
     });
+  } finally {
+    if (seq === loadSeq) state.loadInFlight = false;
   }
 }
 
 async function refreshWeatherData() {
-  if (state.lat == null || state.lon == null) return;
+  if (state.lat == null || state.lon == null || state.isDemo || state.loadInFlight) return;
   await loadLocation(state.lat, state.lon, state.placeName, { silent: true, refreshOnly: true });
 }
 
 function refreshIfStale() {
   if (document.visibilityState !== 'visible') return;
-  if (state.lat == null || state.lon == null) return;
-  if (Date.now() - state.lastRefresh >= AUTO_REFRESH_MS) refreshWeatherData();
+  if (state.lat == null || state.lon == null || state.isDemo || state.loadInFlight) return;
+  const now = Date.now();
+  // After failures, back off exponentially (30s, 60s, 120s, … capped) from
+  // the last attempt instead of retrying on every 15-second tick.
+  const requiredGap = state.refreshFailures > 0
+    ? Math.min(REFRESH_BACKOFF_MAX_MS, 30000 * 2 ** (state.refreshFailures - 1))
+    : AUTO_REFRESH_MS;
+  const since = state.refreshFailures > 0 ? now - state.lastAttemptAt : now - state.lastRefresh;
+  if (since >= requiredGap) refreshWeatherData();
 }
 
 function scheduleAutoRefresh() {
@@ -840,10 +896,6 @@ function renderChart(metric, { animate = true } = {}) {
   state.chartConfig = config;
   Charts.render(dom.chartCanvas, config, { animate });
 }
-function escapeHtml(str) {
-  return String(str).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-}
-
 function renderAlerts(timeZone) {
   const alerts = state.alerts || [];
   dom.alertsList.hidden = alerts.length === 0;
@@ -1015,19 +1067,24 @@ function render() {
 /* Search UI                                                              */
 /* ---------------------------------------------------------------------- */
 
-function closeResults() { dom.resultsPanel.classList.remove('is-open'); dom.resultsPanel.innerHTML = ''; }
+function closeResults() {
+  suggestSeq++; // any suggestion fetch still in flight is now stale
+  dom.resultsPanel.classList.remove('is-open');
+  dom.resultsPanel.innerHTML = '';
+}
 
 function renderResultsPanel(results, q) {
   if (!results.length) {
-    dom.resultsPanel.innerHTML = `<div class="r-empty">No matches for "${q}"</div>`;
+    dom.resultsPanel.innerHTML = `<div class="r-empty">No matches for "${escapeHtml(q)}"</div>`;
     dom.resultsPanel.classList.add('is-open');
     return;
   }
   state.lastResults = results;
+  // Place names come from a third-party API — escape before innerHTML.
   dom.resultsPanel.innerHTML = results.map((r, idx) => `
     <button type="button" data-idx="${idx}" role="option">
-      <div class="r-place">${r.name}</div>
-      <div class="r-region">${[r.admin1, r.country].filter(Boolean).join(', ')}</div>
+      <div class="r-place">${escapeHtml(r.name)}</div>
+      <div class="r-region">${escapeHtml([r.admin1, r.country].filter(Boolean).join(', '))}</div>
     </button>`).join('');
   dom.resultsPanel.classList.add('is-open');
   dom.resultsPanel.querySelectorAll('button').forEach((btn) => {
@@ -1041,7 +1098,15 @@ function renderResultsPanel(results, q) {
 }
 
 async function doSuggest(q) {
-  try { renderResultsPanel(await geocodeSearch(q), q); } catch (_) { /* silent — suggestions are best-effort */ }
+  const seq = ++suggestSeq;
+  try {
+    const results = await geocodeSearch(q);
+    // A newer keystroke (or closing the panel) superseded this request;
+    // rendering now would overwrite fresher suggestions with stale ones.
+    if (seq !== suggestSeq) return;
+    if (dom.searchInput.value.trim() !== q) return;
+    renderResultsPanel(results, q);
+  } catch (_) { /* silent — suggestions are best-effort */ }
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1143,7 +1208,7 @@ async function updateAppVersion() {
   } catch (_) {}
 
   try {
-    const res = await fetch(`https://api.github.com/repos/${owner}/${repo}/commits?per_page=1`, {
+    const res = await fetchWithTimeout(`https://api.github.com/repos/${owner}/${repo}/commits?per_page=1`, {
       headers: { Accept: 'application/vnd.github+json' },
     });
     if (!res.ok) return;
@@ -1205,8 +1270,24 @@ function wireEvents() {
     try {
       const results = await geocodeSearch(q);
       if (!results.length) { toast(`No matches for "${q}"`); return; }
-      selectResult(results[0]);
+      // Enter picks a result only when it is unambiguous: a single match, or
+      // an exact name match. Otherwise show the list so the user chooses —
+      // results[0] is not always the city they meant (London, UK vs Ontario).
+      const exact = results.find((r) => r.name && r.name.toLowerCase() === q.toLowerCase());
+      if (exact) { selectResult(exact); return; }
+      if (results.length === 1) { selectResult(results[0]); return; }
+      renderResultsPanel(results, q);
+      const first = dom.resultsPanel.querySelector('button');
+      if (first) first.focus();
     } catch (_) { toast('Search failed — check your connection.'); }
+  });
+
+  dom.searchInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { closeResults(); return; }
+    if (e.key === 'ArrowDown' && dom.resultsPanel.classList.contains('is-open')) {
+      const first = dom.resultsPanel.querySelector('button');
+      if (first) { e.preventDefault(); first.focus(); }
+    }
   });
 
   dom.searchInput.addEventListener('input', () => {
