@@ -11,6 +11,10 @@ const Charts = (() => {
   let lastLayout = null; // scale + geometry of the last drawn frame
   let hoverIdx = null;
 
+  // Missing readings arrive as null (or occasionally NaN). They must render
+  // as gaps, never as zeros: a null temperature is not a 0° dip.
+  const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
+
   function niceScale(min, max, padFrac = 0.18) {
     if (min === max) { min -= 1; max += 1; }
     const span = max - min;
@@ -65,7 +69,8 @@ const Charts = (() => {
     const innerW = W - padL - padR, innerH = H - padT - padB;
 
     let yMin = Infinity, yMax = -Infinity;
-    series.forEach((s) => s.data.forEach((v) => { if (v < yMin) yMin = v; if (v > yMax) yMax = v; }));
+    series.forEach((s) => s.data.forEach((v) => { if (!isNum(v)) return; if (v < yMin) yMin = v; if (v > yMax) yMax = v; }));
+    if (!Number.isFinite(yMin) || !Number.isFinite(yMax)) { yMin = 0; yMax = 1; } // every reading missing
     const scale = niceScale(yMin, yMax);
 
     drawGrid(ctx, W, H, padL, padR, padT, padB, scale.min, scale.max, opts.yFormat, opts.gridColor, opts.textColor);
@@ -74,30 +79,48 @@ const Charts = (() => {
     const visibleN = Math.max(2, Math.round(n * progress));
 
     series.forEach((s) => {
+      // Split into contiguous runs of real readings; gaps stay gaps.
+      const segments = [];
+      let seg = null;
+      for (let i = 0; i < visibleN; i++) {
+        if (isNum(s.data[i])) { if (!seg) { seg = []; segments.push(seg); } seg.push(i); }
+        else seg = null;
+      }
+
       ctx.save();
       ctx.strokeStyle = s.color;
       ctx.lineWidth = 2.6;
       ctx.lineJoin = 'round';
       ctx.lineCap = 'round';
-      ctx.beginPath();
-      for (let i = 0; i < visibleN; i++) {
-        const x = xAt(i, n, padL, innerW);
-        const y = yAt(s.data[i], scale.min, scale.max, padT, innerH);
-        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-      }
-      ctx.stroke();
+      segments.forEach((pts) => {
+        if (pts.length === 1) {
+          // An isolated reading between gaps: show it as a dot.
+          ctx.beginPath();
+          ctx.arc(xAt(pts[0], n, padL, innerW), yAt(s.data[pts[0]], scale.min, scale.max, padT, innerH), 2.4, 0, Math.PI * 2);
+          ctx.fillStyle = s.color;
+          ctx.fill();
+          return;
+        }
+        ctx.beginPath();
+        pts.forEach((i, k) => {
+          const x = xAt(i, n, padL, innerW);
+          const y = yAt(s.data[i], scale.min, scale.max, padT, innerH);
+          if (k === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
 
-      // soft fill under the primary (first) series
-      if (s === series[0]) {
-        const grad = ctx.createLinearGradient(0, padT, 0, H - padB);
-        grad.addColorStop(0, s.color + '55');
-        grad.addColorStop(1, s.color + '02');
-        ctx.lineTo(xAt(visibleN - 1, n, padL, innerW), H - padB);
-        ctx.lineTo(xAt(0, n, padL, innerW), H - padB);
-        ctx.closePath();
-        ctx.fillStyle = grad;
-        ctx.fill();
-      }
+        // soft fill under the primary (first) series, per segment
+        if (s === series[0]) {
+          const grad = ctx.createLinearGradient(0, padT, 0, H - padB);
+          grad.addColorStop(0, s.color + '55');
+          grad.addColorStop(1, s.color + '02');
+          ctx.lineTo(xAt(pts[pts.length - 1], n, padL, innerW), H - padB);
+          ctx.lineTo(xAt(pts[0], n, padL, innerW), H - padB);
+          ctx.closePath();
+          ctx.fillStyle = grad;
+          ctx.fill();
+        }
+      });
       ctx.restore();
     });
 
@@ -111,6 +134,7 @@ const Charts = (() => {
       ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, H - padB); ctx.stroke();
       ctx.restore();
       series.forEach((s) => {
+        if (!isNum(s.data[nowIndex])) return;
         const y = yAt(s.data[nowIndex], scale.min, scale.max, padT, innerH);
         ctx.save();
         ctx.fillStyle = s.color;
@@ -133,8 +157,9 @@ const Charts = (() => {
     const innerW = W - padL - padR, innerH = H - padT - padB;
     const s = series[0];
 
-    let yMax = Math.max(...s.data, opts.minYMax || 1);
-    let yMin = Math.min(0, ...s.data);
+    const nums = s.data.filter(isNum);
+    let yMax = Math.max(...nums, opts.minYMax || 1);
+    let yMin = Math.min(0, ...nums);
     const scale = niceScale(yMin, yMax, 0.15);
     scale.min = yMin >= 0 ? 0 : Math.min(scale.min, 0);
 
@@ -146,6 +171,7 @@ const Charts = (() => {
     const visibleN = Math.max(1, Math.round(n * progress));
 
     for (let i = 0; i < visibleN; i++) {
+      if (!isNum(s.data[i])) continue; // missing reading: leave a gap, not a zero bar
       const x = xAt(i, n, padL, innerW);
       const y = yAt(s.data[i], scale.min, scale.max, padT, innerH);
       ctx.save();
@@ -191,6 +217,7 @@ const Charts = (() => {
     ctx.globalAlpha = 1;
     if (opts.type === 'bar') {
       const s = opts.series[0];
+      if (!isNum(s.data[i])) { ctx.restore(); return; }
       const barW = (innerW / n) * 0.55;
       const y = yAt(s.data[i], yMin, yMax, padT, innerH);
       const zeroY = yAt(0, yMin, yMax, padT, innerH);
@@ -199,6 +226,7 @@ const Charts = (() => {
       ctx.stroke();
     } else {
       opts.series.forEach((s) => {
+        if (!isNum(s.data[i])) return;
         const y = yAt(s.data[i], yMin, yMax, padT, innerH);
         ctx.beginPath(); ctx.arc(x, y, dashed ? 5 : 4.5, 0, Math.PI * 2);
         ctx.fillStyle = s.color; ctx.fill();

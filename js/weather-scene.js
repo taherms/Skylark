@@ -13,6 +13,7 @@ const WeatherScene = (() => {
   let last = 0;
 
   let sky = { category: 'clear', isDay: true, windKph: 8, precipMm: 0, cloudLevel: 0 };
+  let lastSeedKey = ''; // reseeding particles only when the scene shape actually changes
   const reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
   // gradient recipes per "mood" — used by the CSS crossfade layers, not canvas
@@ -173,6 +174,9 @@ const WeatherScene = (() => {
     canvas.width = Math.round(w * dpr);
     canvas.height = Math.round(h * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    // Resizing clears the canvas; with reduced motion there is no animation
+    // loop to repaint it, so draw the static frame again.
+    if (reduceMotion) frame(performance.now());
   }
 
   // Where the sun/moon sits along its arc right now, based on real progress
@@ -547,13 +551,25 @@ const WeatherScene = (() => {
 
     if (changed) applySkyGradient();
 
-    seedClouds(sky.cloudLevel);
-    seedMist(category === 'fog');
+    // Reseed particles only when the scene shape changes (category, cloud
+    // level, or a meaningful precipitation step). Reseeding on every render
+    // made clouds and rain visibly jump on each auto-refresh and unit toggle.
     const precipIntensity = Math.max(0, Math.min(1.4, precipMm / 4));
-    seedRain(['rain', 'drizzle', 'storm'].includes(category) ? Math.max(0.28, precipIntensity) : 0);
-    seedSnow(category === 'snow' ? Math.max(0.3, precipIntensity) : 0);
+    const seedKey = `${category}|${sky.cloudLevel}|${Math.round(precipIntensity * 4)}`;
+    if (seedKey !== lastSeedKey) {
+      lastSeedKey = seedKey;
+      seedClouds(sky.cloudLevel);
+      seedMist(category === 'fog');
+      seedRain(['rain', 'drizzle', 'storm'].includes(category) ? Math.max(0.28, precipIntensity) : 0);
+      seedSnow(category === 'snow' ? Math.max(0.3, precipIntensity) : 0);
+    }
 
     updateMascot();
+
+    // With reduced motion there is no animation loop, so draw one static
+    // frame of the new scene; otherwise the sky stays frozen at whatever
+    // init() drew before the weather loaded.
+    if (reduceMotion) frame(performance.now());
   }
 
   return { init, setScene };

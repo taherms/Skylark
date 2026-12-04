@@ -85,7 +85,11 @@ function emojiFor(category, isDay) {
 }
 
 const COMPASS = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
-function degToCompass(deg) { return COMPASS[Math.round(((deg % 360) + 360) % 360 / 22.5) % 16]; }
+
+// Missing readings (null/NaN from the APIs) display as "—", never as 0.
+const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
+
+function degToCompass(deg) { return isNum(deg) ? COMPASS[Math.round(((deg % 360) + 360) % 360 / 22.5) % 16] : '—'; }
 
 // Every string that came from the user or a third-party API goes through this
 // before it reaches innerHTML (search results, alert text).
@@ -114,11 +118,11 @@ function moonPhaseInfo(fraction) {
 function cToF(c) { return c * 9 / 5 + 32; }
 function kmhToMph(k) { return k / 1.60934; }
 
-function formatTemp(c) { return Math.round(state.unit === 'F' ? cToF(c) : c); }
+function formatTemp(c) { return isNum(c) ? Math.round(state.unit === 'F' ? cToF(c) : c) : '—'; }
 function windUnitLabel() { return state.unit === 'F' ? 'mph' : 'km/h'; }
-function formatWind(kmh) { return Math.round(state.unit === 'F' ? kmhToMph(kmh) : kmh); }
-function formatPrecip(mm) { return state.unit === 'F' ? (mm / 25.4).toFixed(2) + ' in' : mm.toFixed(1) + ' mm'; }
-function formatPressure(hpa) { return state.unit === 'F' ? (hpa * 0.02953).toFixed(2) + ' inHg' : Math.round(hpa) + ' hPa'; }
+function formatWind(kmh) { return isNum(kmh) ? Math.round(state.unit === 'F' ? kmhToMph(kmh) : kmh) : '—'; }
+function formatPrecip(mm) { return isNum(mm) ? (state.unit === 'F' ? (mm / 25.4).toFixed(2) + ' in' : mm.toFixed(1) + ' mm') : '—'; }
+function formatPressure(hpa) { return isNum(hpa) ? (state.unit === 'F' ? (hpa * 0.02953).toFixed(2) + ' inHg' : Math.round(hpa) + ' hPa') : '—'; }
 function formatVisibility(m) {
   if (m == null) return '—';
   if (state.unit === 'F') { const mi = m / 1609.34; return mi >= 10 ? '10+ mi' : mi.toFixed(1) + ' mi'; }
@@ -172,13 +176,39 @@ async function fetchWeather(lat, lon) {
   });
   const res = await fetchWithTimeout(`https://api.open-meteo.com/v1/forecast?${params.toString()}`);
   if (!res.ok) throw new Error('weather_fetch_failed');
-  return res.json();
+  return normalizeWeatherPayload(await res.json());
+}
+
+// Guarantee the shape render() and the charts rely on: every hourly series
+// the app reads exists, is as long as hourly.time, and holds numbers or
+// null (never undefined/NaN). Open-Meteo occasionally omits a series or
+// returns null readings; downstream code treats null as "no reading".
+const HOURLY_SERIES = ['temperature_2m', 'apparent_temperature', 'precipitation_probability', 'precipitation',
+  'weather_code', 'relative_humidity_2m', 'wind_speed_10m', 'wind_gusts_10m', 'uv_index', 'visibility',
+  'cloud_cover', 'is_day'];
+const DAILY_SERIES = ['temperature_2m_max', 'temperature_2m_min', 'uv_index_max', 'moon_phase'];
+
+function normalizeWeatherPayload(data) {
+  if (!data || typeof data !== 'object') return data;
+  const hourly = data.hourly || (data.hourly = {});
+  const n = Array.isArray(hourly.time) ? hourly.time.length : 0;
+  HOURLY_SERIES.forEach((key) => {
+    const arr = Array.isArray(hourly[key]) ? hourly[key] : [];
+    hourly[key] = Array.from({ length: n }, (_, i) => (isNum(arr[i]) ? arr[i] : null));
+  });
+  const daily = data.daily || (data.daily = {});
+  DAILY_SERIES.forEach((key) => {
+    const arr = Array.isArray(daily[key]) ? daily[key] : [];
+    daily[key] = arr.map((v) => (isNum(v) ? v : null));
+    if (!daily[key].length) daily[key] = [null];
+  });
+  return data;
 }
 
 async function fetchAQI(lat, lon) {
   const params = new URLSearchParams({
     latitude: lat, longitude: lon,
-    current: 'us_aqi,european_aqi,pm2_5,pm10',
+    current: 'us_aqi',
     hourly: 'us_aqi',
     timezone: 'auto', forecast_days: '3',
   });
@@ -196,7 +226,9 @@ async function fetchKp() {
   // Older versions of this product were an array of arrays with a header row.
   const rows = Array.isArray(raw[0]) ? raw.slice(1).map(([time_tag, kp, observed]) => ({ time_tag, kp, observed })) : raw;
   return rows
-    .map((r) => ({ t: Date.parse(r.time_tag + 'Z'), kp: Number(r.kp), predicted: r.observed === 'predicted' }))
+    // time_tag is UTC without a zone suffix today; strip one if SWPC adds it,
+    // otherwise the appended 'Z' would make the parse NaN.
+    .map((r) => ({ t: Date.parse(String(r.time_tag).replace(/Z$/, '') + 'Z'), kp: Number(r.kp), predicted: r.observed === 'predicted' }))
     .filter((r) => Number.isFinite(r.t) && Number.isFinite(r.kp));
 }
 
@@ -242,7 +274,9 @@ async function fetchEcccAlerts(lat, lon) {
   const data = await res.json();
   const now = Date.now();
   return (data.features || [])
-    .map(({ id, properties: p }) => p && ({ id: String(id).split('_')[0], p }))
+    // Dedupe key: full feature id + area + alert name. Keying on the id
+    // prefix alone could collapse distinct alerts that share a prefix.
+    .map(({ id, properties: p }) => p && ({ id: `${id}|${p.feature_name_en || ''}|${p.alert_name_en || ''}`, p }))
     .filter((a) => a && a.p.status_en !== 'ended' && Date.parse(a.p.expiration_datetime) > now)
     .map(({ id, p }) => ({
       id,
@@ -792,21 +826,25 @@ function buildChartDatasets(hourly, nowIndex, aqiHourly, nowIndexAqi) {
     const i = nowIndex + k;
     const d = parseLocal(hourly.time[i]);
     labels.push(k === 0 ? 'Now' : hourLabel(d));
-    temp.push(state.unit === 'F' ? cToF(hourly.temperature_2m[i]) : hourly.temperature_2m[i]);
-    feels.push(state.unit === 'F' ? cToF(hourly.apparent_temperature[i]) : hourly.apparent_temperature[i]);
-    pop.push(hourly.precipitation_probability ? hourly.precipitation_probability[i] : 0);
-    precipMm.push(hourly.precipitation ? hourly.precipitation[i] : 0);
-    wind.push(state.unit === 'F' ? kmhToMph(hourly.wind_speed_10m[i]) : hourly.wind_speed_10m[i]);
-    gust.push(state.unit === 'F' ? kmhToMph(hourly.wind_gusts_10m[i]) : hourly.wind_gusts_10m[i]);
-    hum.push(hourly.relative_humidity_2m[i]);
-    uv.push(hourly.uv_index ? hourly.uv_index[i] : 0);
-    clouds.push(hourly.cloud_cover ? hourly.cloud_cover[i] : 0);
+    // Missing readings stay null so charts draw gaps instead of zero dips.
+    const convTemp = (v) => (!isNum(v) ? null : state.unit === 'F' ? cToF(v) : v);
+    const convWind = (v) => (!isNum(v) ? null : state.unit === 'F' ? kmhToMph(v) : v);
+    const numOrNull = (v) => (isNum(v) ? v : null);
+    temp.push(convTemp(hourly.temperature_2m[i]));
+    feels.push(convTemp(hourly.apparent_temperature[i]));
+    pop.push(numOrNull(hourly.precipitation_probability[i]));
+    precipMm.push(numOrNull(hourly.precipitation[i]));
+    wind.push(convWind(hourly.wind_speed_10m[i]));
+    gust.push(convWind(hourly.wind_gusts_10m[i]));
+    hum.push(numOrNull(hourly.relative_humidity_2m[i]));
+    uv.push(numOrNull(hourly.uv_index[i]));
+    clouds.push(numOrNull(hourly.cloud_cover[i]));
     const ai = nowIndexAqi + k;
-    aqi.push(aqiHourly && aqiHourly.us_aqi && ai < aqiHourly.us_aqi.length ? aqiHourly.us_aqi[ai] : null);
+    aqi.push(aqiHourly && aqiHourly.us_aqi && ai < aqiHourly.us_aqi.length ? numOrNull(aqiHourly.us_aqi[ai]) : null);
   }
   return {
     labels, temp, feels, pop, precipMm, wind, gust, hum, uv, aqi, clouds,
-    auroraChance: aurora.map((h) => h.chance || 0), kp: aurora.map((h) => h.kp),
+    auroraChance: aurora.map((h) => (isNum(h.chance) ? h.chance : null)), kp: aurora.map((h) => h.kp),
     sourceStart: nowIndex,
   };
 }
@@ -868,7 +906,7 @@ function renderChart(metric, { animate = true } = {}) {
     const barColors = cd.aqi.map((v) => aqiCategory(v).color);
     config = {
       type: 'bar', labels: cd.labels, nowIndex: 0, yFormat: (v) => Math.round(v),
-      series: [{ name: 'US AQI', color: '#9aa4b2', data: cd.aqi.map((v) => (v == null ? 0 : v)), barColors }],
+      series: [{ name: 'US AQI', color: '#9aa4b2', data: cd.aqi, barColors }],
       gridColor: 'rgba(255,255,255,0.5)', textColor: '#ffffff',
     };
     dom.chartLegend.innerHTML = legendDot('#4cb782', 'Good') + legendDot('#f0a93c', 'Moderate') + legendDot('#e8615c', 'Unhealthy');
@@ -885,7 +923,7 @@ function renderChart(metric, { animate = true } = {}) {
       series: [{ name: 'Aurora chance', color: '#5be3a1', data: cd.auroraChance }],
       extraRows: [
         { name: 'Kp', color: '#b48cff', data: cd.kp, format: (v) => (v == null ? '—' : v.toFixed(1)) },
-        { name: 'Clouds', color: '#b8c4d6', data: cd.clouds, format: (v) => `${Math.round(v)}%` },
+        { name: 'Clouds', color: '#b8c4d6', data: cd.clouds, format: (v) => (v == null ? '—' : `${Math.round(v)}%`) },
       ],
       gridColor: 'rgba(255,255,255,0.5)', textColor: '#ffffff',
     };
@@ -1007,10 +1045,11 @@ function render() {
   // --- chips ---
   const popSlice = hourly.precipitation_probability.slice(nowIndex, Math.min(hourly.time.length, nowIndex + 24));
   const precipSlice = hourly.precipitation.slice(nowIndex, Math.min(hourly.time.length, nowIndex + 24));
-  const popNext6 = Math.max(0, ...popSlice.slice(0, Math.min(6, popSlice.length)));
-  const popMax24 = Math.max(0, ...popSlice);
-  const precipSum24 = precipSlice.reduce((a, b) => a + b, 0);
-  const uvNow = hourly.uv_index ? hourly.uv_index[nowIndex] : 0;
+  const maxNum = (arr) => arr.reduce((m, v) => (isNum(v) && v > m ? v : m), 0);
+  const popNext6 = maxNum(popSlice.slice(0, Math.min(6, popSlice.length)));
+  const popMax24 = maxNum(popSlice);
+  const precipSum24 = precipSlice.reduce((a, b) => a + (isNum(b) ? b : 0), 0);
+  const uvNow = isNum(hourly.uv_index[nowIndex]) ? hourly.uv_index[nowIndex] : null;
   const uvMax = daily.uv_index_max ? daily.uv_index_max[0] : uvNow;
   const visibilityNow = hourly.visibility ? hourly.visibility[nowIndex] : null;
   const aqiUS = aqiData && aqiData.current ? aqiData.current.us_aqi : null;
@@ -1022,7 +1061,7 @@ function render() {
   dom.chipWind.textContent = `${formatWind(cur.wind_speed_10m)} ${windUnitLabel()}`;
   dom.chipWindSub.textContent = degToCompass(cur.wind_direction_10m);
   dom.chipGust.textContent = `${formatWind(cur.wind_gusts_10m)} ${windUnitLabel()}`;
-  dom.chipHumidity.textContent = `${Math.round(cur.relative_humidity_2m)}%`;
+  dom.chipHumidity.textContent = isNum(cur.relative_humidity_2m) ? `${Math.round(cur.relative_humidity_2m)}%` : '—';
 
   const aqiCat = aqiCategory(aqiUS);
   dom.chipAqi.textContent = aqiUS != null ? Math.round(aqiUS) : '—';
