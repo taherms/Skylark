@@ -657,6 +657,7 @@ function useMyLocation() {
 }
 
 function selectResult(r) {
+  dom.searchInput.value = '';
   if (r.isDemo) {
     const presetId = r.demoMode || 'warm-clear';
     const label = r.name || `Skylark Weather Lab — ${presetId}`;
@@ -1097,6 +1098,19 @@ function renderResultsPanel(results, q) {
   });
 }
 
+// Decides what pressing Enter should do with a result set. Auto-select only
+// when the choice is unambiguous: exactly one result, or exactly one result
+// whose name matches the query exactly. Several same-name cities (the many
+// Londons) must show the list — picking the first exact match would silently
+// choose the wrong one.
+function pickSubmitResult(results, q) {
+  if (!results.length) return { action: 'none' };
+  const exact = results.filter((r) => r.name && r.name.toLowerCase() === q.toLowerCase());
+  if (exact.length === 1) return { action: 'select', result: exact[0] };
+  if (results.length === 1) return { action: 'select', result: results[0] };
+  return { action: 'list' };
+}
+
 async function doSuggest(q) {
   const seq = ++suggestSeq;
   try {
@@ -1269,13 +1283,9 @@ function wireEvents() {
     closeResults();
     try {
       const results = await geocodeSearch(q);
-      if (!results.length) { toast(`No matches for "${q}"`); return; }
-      // Enter picks a result only when it is unambiguous: a single match, or
-      // an exact name match. Otherwise show the list so the user chooses —
-      // results[0] is not always the city they meant (London, UK vs Ontario).
-      const exact = results.find((r) => r.name && r.name.toLowerCase() === q.toLowerCase());
-      if (exact) { selectResult(exact); return; }
-      if (results.length === 1) { selectResult(results[0]); return; }
+      const pick = pickSubmitResult(results, q);
+      if (pick.action === 'none') { toast(`No matches for "${q}"`); return; }
+      if (pick.action === 'select') { selectResult(pick.result); return; }
       renderResultsPanel(results, q);
       const first = dom.resultsPanel.querySelector('button');
       if (first) first.focus();
