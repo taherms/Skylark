@@ -169,8 +169,9 @@ async function fetchWeather(lat, lon) {
     latitude: lat, longitude: lon,
     current: ['temperature_2m', 'relative_humidity_2m', 'apparent_temperature', 'is_day', 'precipitation',
       'weather_code', 'cloud_cover', 'pressure_msl', 'wind_speed_10m', 'wind_direction_10m', 'wind_gusts_10m'].join(','),
-    hourly: ['temperature_2m', 'apparent_temperature', 'precipitation_probability', 'precipitation', 'weather_code',
-      'relative_humidity_2m', 'wind_speed_10m', 'wind_gusts_10m', 'uv_index', 'visibility', 'cloud_cover', 'is_day'].join(','),
+    hourly: ['temperature_2m', 'apparent_temperature', 'precipitation_probability', 'precipitation', 'rain', 'showers',
+      'snowfall', 'weather_code', 'relative_humidity_2m', 'wind_speed_10m', 'wind_gusts_10m', 'uv_index', 'visibility',
+      'cloud_cover', 'is_day'].join(','),
     daily: ['temperature_2m_max', 'temperature_2m_min', 'uv_index_max', 'precipitation_probability_max', 'precipitation_sum', 'sunrise', 'sunset', 'moonrise', 'moonset', 'moon_phase'].join(','),
     timezone: 'auto', forecast_days: '3', wind_speed_unit: 'kmh',
   });
@@ -184,8 +185,8 @@ async function fetchWeather(lat, lon) {
 // null (never undefined/NaN). Open-Meteo occasionally omits a series or
 // returns null readings; downstream code treats null as "no reading".
 const HOURLY_SERIES = ['temperature_2m', 'apparent_temperature', 'precipitation_probability', 'precipitation',
-  'weather_code', 'relative_humidity_2m', 'wind_speed_10m', 'wind_gusts_10m', 'uv_index', 'visibility',
-  'cloud_cover', 'is_day'];
+  'rain', 'showers', 'snowfall', 'weather_code', 'relative_humidity_2m', 'wind_speed_10m', 'wind_gusts_10m',
+  'uv_index', 'visibility', 'cloud_cover', 'is_day'];
 const DAILY_SERIES = ['temperature_2m_max', 'temperature_2m_min', 'uv_index_max', 'moon_phase'];
 
 function normalizeWeatherPayload(data) {
@@ -429,6 +430,9 @@ function makeDemoWeatherPayload(preset) {
       apparent_temperature: hourlyFeels,
       precipitation_probability: hourlyPop,
       precipitation: hourlyPrecip,
+      rain: preset.category === 'snow' ? hourlyPrecip.map(() => 0) : hourlyPrecip,
+      showers: hourlyPrecip.map(() => 0),
+      snowfall: preset.category === 'snow' ? hourlyPrecip : hourlyPrecip.map(() => 0),
       weather_code: weatherCodes,
       relative_humidity_2m: hourlyHumidity,
       wind_speed_10m: hourlyWind,
@@ -818,9 +822,31 @@ function renderHourStrip(hourly, nowIndex) {
   dom.hourStrip.innerHTML = items.join('');
 }
 
+// Open-Meteo's precipitation_probability covers any precipitation (rain,
+// showers, or snow), so split it into rain and snow chances per hour using
+// the forecast amounts: liquid (rain + showers, mm) vs snowfall (cm, which
+// at the usual 10:1 ratio is roughly mm of water). When both amounts are
+// zero but a chance remains, fall back to the weather code, then to
+// temperature. The two chances always sum back to the original probability.
+const SNOW_WEATHER_CODES = new Set([71, 73, 75, 77, 85, 86]);
+const FREEZING_RAIN_CODES = new Set([56, 57, 66, 67]);
+
+function splitPrecipChance(probability, liquidMm, snowfallCm, weatherCode, tempC) {
+  if (!isNum(probability)) return [null, null];
+  const liquid = isNum(liquidMm) ? liquidMm : 0;
+  const snowWater = isNum(snowfallCm) ? snowfallCm : 0;
+  let snowShare;
+  if (liquid + snowWater > 0) snowShare = snowWater / (liquid + snowWater);
+  else if (SNOW_WEATHER_CODES.has(weatherCode)) snowShare = 1;
+  else if (FREEZING_RAIN_CODES.has(weatherCode)) snowShare = 0;
+  else snowShare = isNum(tempC) && tempC <= 0 ? 1 : 0;
+  const snowChance = Math.round(probability * snowShare);
+  return [probability - snowChance, snowChance];
+}
+
 function buildChartDatasets(hourly, nowIndex, aqiHourly, nowIndexAqi) {
   const n = Math.min(48, hourly.time.length - nowIndex);
-  const labels = [], temp = [], feels = [], pop = [], precipMm = [], wind = [], gust = [], hum = [], uv = [], aqi = [], clouds = [];
+  const labels = [], temp = [], feels = [], pop = [], rainChance = [], snowChance = [], precipMm = [], wind = [], gust = [], hum = [], uv = [], aqi = [], clouds = [];
   const aurora = auroraHourly(state.rawWeather, state.rawKp, nowIndex, n).hours;
   for (let k = 0; k < n; k++) {
     const i = nowIndex + k;
@@ -833,6 +859,12 @@ function buildChartDatasets(hourly, nowIndex, aqiHourly, nowIndexAqi) {
     temp.push(convTemp(hourly.temperature_2m[i]));
     feels.push(convTemp(hourly.apparent_temperature[i]));
     pop.push(numOrNull(hourly.precipitation_probability[i]));
+    const at = (arr) => (Array.isArray(arr) ? arr[i] : null);
+    const liquid = (numOrNull(at(hourly.rain)) || 0) + (numOrNull(at(hourly.showers)) || 0);
+    const [rainC, snowC] = splitPrecipChance(
+      hourly.precipitation_probability[i], liquid, at(hourly.snowfall), hourly.weather_code[i], hourly.temperature_2m[i]);
+    rainChance.push(rainC);
+    snowChance.push(snowC);
     precipMm.push(numOrNull(hourly.precipitation[i]));
     wind.push(convWind(hourly.wind_speed_10m[i]));
     gust.push(convWind(hourly.wind_gusts_10m[i]));
@@ -843,7 +875,7 @@ function buildChartDatasets(hourly, nowIndex, aqiHourly, nowIndexAqi) {
     aqi.push(aqiHourly && aqiHourly.us_aqi && ai < aqiHourly.us_aqi.length ? numOrNull(aqiHourly.us_aqi[ai]) : null);
   }
   return {
-    labels, temp, feels, pop, precipMm, wind, gust, hum, uv, aqi, clouds,
+    labels, temp, feels, pop, rainChance, snowChance, precipMm, wind, gust, hum, uv, aqi, clouds,
     auroraChance: aurora.map((h) => (isNum(h.chance) ? h.chance : null)), kp: aurora.map((h) => h.kp),
     sourceStart: nowIndex,
   };
@@ -877,10 +909,17 @@ function renderChart(metric, { animate = true } = {}) {
   } else if (metric === 'precip') {
     config = {
       type: 'bar', labels: cd.labels, nowIndex: 0, yFormat: (v) => Math.round(v) + '%',
-      series: [{ name: 'Chance of rain', color: '#5bc8ff', data: cd.pop }],
+      series: [
+        { name: 'Chance of rain', color: '#5bc8ff', data: cd.rainChance, stack: true },
+        { name: 'Chance of snow', color: '#f2f7fd', data: cd.snowChance, stack: true, hideWhenZero: true },
+      ],
+      extraRows: [
+        { name: 'Precipitation', color: '#8fd0ff', data: cd.precipMm, format: (v) => (v == null ? '—' : `${v.toFixed(1)} mm`) },
+      ],
       gridColor: 'rgba(255,255,255,0.5)', textColor: '#ffffff',
     };
-    dom.chartLegend.innerHTML = legendDot('#5bc8ff', 'Chance of precipitation');
+    dom.chartLegend.innerHTML = legendDot('#5bc8ff', 'Chance of rain')
+      + (cd.snowChance.some((v) => v > 0) ? legendDot('#f2f7fd', 'Chance of snow') : '');
   } else if (metric === 'wind') {
     config = {
       type: 'line', labels: cd.labels, nowIndex: 0, yFormat: (v) => Math.round(v),
@@ -1431,17 +1470,25 @@ function chartValueLabel(metric, value) {
   return `${Math.round(value)}`;
 }
 
+// Tooltip rows for one chart index. A series flagged hideWhenZero (the snow
+// chance) is omitted while its value is 0 or missing; other rows always
+// show, including a 0% rain chance.
+function chartTooltipRows(config, metric, index) {
+  const row = (color, name, value) => `<span class="tt-row"><i class="tt-dot" style="background:${color}"></i>${name}: <strong>${value}</strong></span>`;
+  return config.series
+    .filter((s) => !(s.hideWhenZero && !(s.data[index] > 0)))
+    .map((s) => row((s.barColors && s.barColors[index]) || s.color, s.name, chartValueLabel(metric, s.data[index])))
+    .concat((config.extraRows || []).map((r) => row(r.color, r.name, r.format(r.data[index]))))
+    .join('');
+}
+
 function showChartTooltip(event) {
   if (!state.chartData || !state.chartConfig) return;
   const rect = dom.chartCanvas.getBoundingClientRect();
   const index = chartIndexAtEvent(event);
   const metric = state.activeMetric || 'temp';
   const time = state.chartData.labels[index];
-  const row = (color, name, value) => `<span class="tt-row"><i class="tt-dot" style="background:${color}"></i>${name}: <strong>${value}</strong></span>`;
-  const rows = state.chartConfig.series
-    .map((s) => row((s.barColors && s.barColors[index]) || s.color, s.name, chartValueLabel(metric, s.data[index])))
-    .concat((state.chartConfig.extraRows || []).map((r) => row(r.color, r.name, r.format(r.data[index]))))
-    .join('');
+  const rows = chartTooltipRows(state.chartConfig, metric, index);
 
   // Snap the tooltip to the data point (drawn by Charts.hover) instead of the raw pointer.
   const anchor = Charts.hover(index) || { x: event.clientX - rect.left, y: rect.height / 2 };

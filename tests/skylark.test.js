@@ -215,6 +215,45 @@ async function appTests() {
   check('chart pop keeps null gap', cd.pop[1] === null);
   check('aurora chance null without Kp', cd.auroraChance.every((v) => v === null));
 
+  // Precipitation chance split into rain vs snow
+  state.rawWeather = normalizeWeatherPayload({
+    utc_offset_seconds: 0,
+    current: { temperature_2m: 0 },
+    hourly: {
+      time: ['2026-12-04T00:00', '2026-12-04T01:00', '2026-12-04T02:00', '2026-12-04T03:00', '2026-12-04T04:00', '2026-12-04T05:00', '2026-12-04T06:00'],
+      temperature_2m: [10, -3, 0, -1, 5, -2, 4], apparent_temperature: [10, -3, 0, -1, 5, -2, 4],
+      precipitation_probability: [80, 80, 90, 60, 60, 50, null], precipitation: [2, 3, 2, 0, 0, 0, 0],
+      rain: [2, 0, 1, 0, 0, 0, 0], showers: [0, 0, 0, 0, 0, 0, 0], snowfall: [0, 3, 1, 0, 0, 0, 0],
+      weather_code: [61, 71, 71, 71, 61, 3, 1],
+      wind_speed_10m: [10, 10, 10, 10, 10, 10, 10], wind_gusts_10m: [20, 20, 20, 20, 20, 20, 20],
+      relative_humidity_2m: [50, 50, 50, 50, 50, 50, 50], uv_index: [1, 1, 1, 1, 1, 1, 1], cloud_cover: [20, 20, 20, 20, 20, 20, 20],
+      is_day: [1, 1, 1, 1, 1, 1, 1], visibility: [10000, 10000, 10000, 10000, 10000, 10000, 10000],
+    },
+    daily: {},
+  });
+  const cd2 = buildChartDatasets(state.rawWeather.hourly, 0, null, 0);
+  check('rain-only hour: all rain chance', cd2.rainChance[0] === 80 && cd2.snowChance[0] === 0);
+  check('snow-only hour: all snow chance', cd2.rainChance[1] === 0 && cd2.snowChance[1] === 80);
+  check('mixed hour splits by amount and sums to total', cd2.rainChance[2] === 45 && cd2.snowChance[2] === 45);
+  check('zero amounts fall back to snow weather code', cd2.snowChance[3] === 60 && cd2.rainChance[3] === 0);
+  check('zero amounts with rain code stay rain', cd2.rainChance[4] === 60 && cd2.snowChance[4] === 0);
+  check('zero amounts fall back to sub-zero temperature', cd2.snowChance[5] === 50 && cd2.rainChance[5] === 0);
+  check('missing probability stays null', cd2.rainChance[6] === null && cd2.snowChance[6] === null);
+
+  // Tooltip rows: snow hidden at 0%, rain always shown
+  const tipConfig = {
+    series: [
+      { name: 'Chance of rain', color: '#5bc8ff', data: [0, 30] },
+      { name: 'Chance of snow', color: '#f2f7fd', data: [80, 0], hideWhenZero: true },
+    ],
+    extraRows: [{ name: 'Precipitation', color: '#8fd0ff', data: [2.5, 0], format: (v) => v.toFixed(1) + ' mm' }],
+  };
+  const rowsSnow = chartTooltipRows(tipConfig, 'precip', 0);
+  const rowsRain = chartTooltipRows(tipConfig, 'precip', 1);
+  check('tooltip shows rain 0% and snow 80%', rowsSnow.includes('Chance of rain: <strong>0%</strong>') && rowsSnow.includes('Chance of snow: <strong>80%</strong>'));
+  check('tooltip hides snow row at 0%', rowsRain.includes('Chance of rain: <strong>30%</strong>') && !rowsRain.includes('Chance of snow'));
+  check('tooltip keeps precipitation amount row', rowsSnow.includes('Precipitation: <strong>2.5 mm</strong>'));
+
   // Kp parsing tolerates a Z suffix
   globalThis.fetch = async () => okJson([{ time_tag: '2026-12-04T00:00:00Z', kp: 3.5, observed: 'predicted' }]);
   const kp = await fetchKp();
@@ -269,7 +308,7 @@ function chartsTests() {
     lineTo(x, y) { ops.push(['lineTo', x, y]); },
     arc(x, y) { ops.push(['arc', x, y]); },
     arcTo() {}, stroke() {}, fill() { ops.push(['fill']); },
-    fillRect() {}, clearRect() {}, fillText() {}, setLineDash() {}, setTransform() {},
+    fillRect() { ops.push(['fillRect']); }, clearRect() {}, fillText() {}, setLineDash() {}, setTransform() {},
     createLinearGradient: () => grad,
   };
   const canvas = { clientWidth: 600, clientHeight: 240, width: 0, height: 0, getContext: () => ctx, getBoundingClientRect: () => ({ left: 0, width: 600 }) };
@@ -302,6 +341,26 @@ function chartsTests() {
   Charts.render(canvas, { ...base, type: 'bar', series: [{ name: 'P', color: '#00f', data: [5, null, 0, 3, null, 2, 1] }] }, { animate: false });
   const fills = ops.filter((o) => o[0] === 'fill');
   check('bar chart skips nulls but draws real zeros (5 bars)', fills.length === 5);
+
+  // Stacked bars: rain (blue) under snow (white); lower segments are plain
+  // rects, the top segment is the rounded fill. Index 3 is all-null (gap).
+  ops.length = 0;
+  Charts.render(canvas, { ...base, labels: ['a', 'b', 'c', 'd'], type: 'bar', series: [
+    { name: 'Chance of rain', color: '#5bc8ff', data: [50, 0, 30, null], stack: true },
+    { name: 'Chance of snow', color: '#f2f7fd', data: [0, 40, 30, null], stack: true },
+  ] }, { animate: false });
+  const stackFills = ops.filter((o) => o[0] === 'fill').length;
+  const stackRects = ops.filter((o) => o[0] === 'fillRect').length;
+  check('stacked bars draw one top fill per non-gap index', stackFills === 3);
+  check('stacked bars draw lower segment as plain rect', stackRects === 1);
+  check('stacked bars produce no NaN coordinates', ops.every((o) => o.slice(1).every((v) => v === undefined || Number.isFinite(v))));
+
+  ops.length = 0;
+  Charts.render(canvas, { ...base, labels: ['a', 'b'], type: 'bar', series: [
+    { name: 'Chance of rain', color: '#5bc8ff', data: [0, 20], stack: true },
+    { name: 'Chance of snow', color: '#f2f7fd', data: [0, 0], stack: true },
+  ] }, { animate: false });
+  check('all-zero stack keeps baseline tick', ops.filter((o) => o[0] === 'fill').length === 2);
 
   ops.length = 0;
   let threw = false;
