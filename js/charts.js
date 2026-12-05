@@ -151,13 +151,27 @@ const Charts = (() => {
     drawXLabels(ctx, labels, H, padL, padR, padB, Math.max(1, Math.round(n / 6)), opts.textColor);
   }
 
+  // Stacked bars (precipitation: blue rain chance under white snow chance).
+  // A stack total is null when no stacked series has a reading at that
+  // index, so the bar leaves a gap like a missing single-series value.
+  function isStacked(series) { return series.some((s) => s.stack); }
+  function stackTotalAt(series, i) {
+    let total = 0, any = false;
+    series.forEach((s) => { if (s.stack && isNum(s.data[i])) { total += s.data[i]; any = true; } });
+    return any ? total : null;
+  }
+
   function renderBar(ctx, opts) {
     const { W, H, labels, series, nowIndex, progress } = opts;
     const padL = PAD_L, padR = PAD_R, padT = 14, padB = 22;
     const innerW = W - padL - padR, innerH = H - padT - padB;
     const s = series[0];
+    const stacked = isStacked(series);
+    const n = labels.length;
 
-    const nums = s.data.filter(isNum);
+    const nums = stacked
+      ? Array.from({ length: n }, (_, i) => stackTotalAt(series, i)).filter(isNum)
+      : s.data.filter(isNum);
     let yMax = Math.max(...nums, opts.minYMax || 1);
     let yMin = Math.min(0, ...nums);
     const scale = niceScale(yMin, yMax, 0.15);
@@ -165,14 +179,52 @@ const Charts = (() => {
 
     drawGrid(ctx, W, H, padL, padR, padT, padB, scale.min, scale.max, opts.yFormat, opts.gridColor, opts.textColor);
 
-    const n = labels.length;
     const barW = (innerW / n) * 0.55;
     const zeroY = yAt(0, scale.min, scale.max, padT, innerH);
     const visibleN = Math.max(1, Math.round(n * progress));
 
     for (let i = 0; i < visibleN; i++) {
-      if (!isNum(s.data[i])) continue; // missing reading: leave a gap, not a zero bar
       const x = xAt(i, n, padL, innerW);
+      if (stacked) {
+        const total = stackTotalAt(series, i);
+        if (total == null) continue; // no readings: leave a gap
+        const segments = series.filter((seg) => seg.stack && isNum(seg.data[i]) && seg.data[i] > 0);
+        ctx.save();
+        if (!segments.length) {
+          // All chances are 0: keep the tiny baseline tick the single-series
+          // chart drew, in the first stacked series' colour.
+          const first = series.find((seg) => seg.stack);
+          ctx.fillStyle = (first.barColors && first.barColors[i]) || first.color;
+          roundRect(ctx, x - barW / 2, zeroY - 2, barW, 2, 1);
+          ctx.fill();
+        } else {
+          let base = 0;
+          segments.forEach((seg, segIndex) => {
+            const yTop = yAt(base + seg.data[i], scale.min, scale.max, padT, innerH);
+            const yBase = yAt(base, scale.min, scale.max, padT, innerH);
+            ctx.fillStyle = (seg.barColors && seg.barColors[i]) || seg.color;
+            if (segIndex === segments.length - 1) {
+              const h = Math.max(2, yBase - yTop);
+              roundRect(ctx, x - barW / 2, yTop, barW, h, Math.min(4, barW / 2, h / 2));
+              ctx.fill();
+            } else {
+              ctx.fillRect(x - barW / 2, yTop, barW, yBase - yTop);
+            }
+            base += seg.data[i];
+          });
+        }
+        if (nowIndex === i) {
+          const y = yAt(total, scale.min, scale.max, padT, innerH);
+          const top = Math.min(y, zeroY), h = Math.max(2, Math.abs(zeroY - y));
+          ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+          ctx.lineWidth = 1.5;
+          roundRect(ctx, x - barW / 2, top, barW, h, Math.min(4, barW / 2, h / 2));
+          ctx.stroke();
+        }
+        ctx.restore();
+        continue;
+      }
+      if (!isNum(s.data[i])) continue; // missing reading: leave a gap, not a zero bar
       const y = yAt(s.data[i], scale.min, scale.max, padT, innerH);
       ctx.save();
       ctx.fillStyle = (s.barColors && s.barColors[i]) || s.color;
@@ -216,10 +268,10 @@ const Charts = (() => {
     ctx.setLineDash([]);
     ctx.globalAlpha = 1;
     if (opts.type === 'bar') {
-      const s = opts.series[0];
-      if (!isNum(s.data[i])) { ctx.restore(); return; }
+      const value = isStacked(opts.series) ? stackTotalAt(opts.series, i) : opts.series[0].data[i];
+      if (!isNum(value)) { ctx.restore(); return; }
       const barW = (innerW / n) * 0.55;
-      const y = yAt(s.data[i], yMin, yMax, padT, innerH);
+      const y = yAt(value, yMin, yMax, padT, innerH);
       const zeroY = yAt(0, yMin, yMax, padT, innerH);
       const h = Math.max(2, Math.abs(zeroY - y)) + 4;
       roundRect(ctx, x - barW / 2 - 2, Math.min(y, zeroY) - 2, barW + 4, h, Math.min(4, h / 2));
@@ -289,7 +341,9 @@ const Charts = (() => {
     drawFrame(last.canvas, last.config, 1, index);
     if (index == null || !lastLayout) return null;
     const { n, padL, padT, innerW, innerH, yMin, yMax } = lastLayout;
-    const top = Math.max(...last.config.series.map((s) => s.data[index]).filter((v) => v != null));
+    const top = last.config.type === 'bar' && isStacked(last.config.series)
+      ? stackTotalAt(last.config.series, index)
+      : Math.max(...last.config.series.map((s) => s.data[index]).filter((v) => v != null));
     return { x: xAt(index, n, padL, innerW), y: yAt(Number.isFinite(top) ? top : yMin, yMin, yMax, padT, innerH) };
   }
 
