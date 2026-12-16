@@ -254,6 +254,14 @@ async function appTests() {
   check('tooltip hides snow row at 0%', rowsRain.includes('Chance of rain: <strong>30%</strong>') && !rowsRain.includes('Chance of snow'));
   check('tooltip keeps precipitation amount row', rowsSnow.includes('Precipitation: <strong>2.5 mm</strong>'));
 
+  // Trace precipitation labels: ensemble chance vs main-run amount mismatch
+  check('small amount rounds to trace, not 0.0 mm', formatPrecip(0.03, 80) === 'trace');
+  check('zero amount with real chance is trace possible', formatPrecip(0, 35) === 'trace possible');
+  check('zero amount with low chance stays 0.0 mm', formatPrecip(0, 10) === '0.0 mm');
+  check('zero amount without chance stays 0.0 mm', formatPrecip(0) === '0.0 mm');
+  check('measurable amount unchanged', formatPrecip(2.5, 90) === '2.5 mm' && formatPrecip(0.1, 50) === '0.1 mm');
+  check('missing amount stays dash', formatPrecip(null, 90) === '—');
+
   // Kp parsing tolerates a Z suffix
   globalThis.fetch = async () => okJson([{ time_tag: '2026-12-04T00:00:00Z', kp: 3.5, observed: 'predicted' }]);
   const kp = await fetchKp();
