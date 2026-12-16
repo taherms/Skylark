@@ -121,7 +121,17 @@ function kmhToMph(k) { return k / 1.60934; }
 function formatTemp(c) { return isNum(c) ? Math.round(state.unit === 'F' ? cToF(c) : c) : '—'; }
 function windUnitLabel() { return state.unit === 'F' ? 'mph' : 'km/h'; }
 function formatWind(kmh) { return isNum(kmh) ? Math.round(state.unit === 'F' ? kmhToMph(kmh) : kmh) : '—'; }
-function formatPrecip(mm) { return isNum(mm) ? (state.unit === 'F' ? (mm / 25.4).toFixed(2) + ' in' : mm.toFixed(1) + ' mm') : '—'; }
+// Precipitation amount label. Open-Meteo's probability (ensemble) and amount
+// (main model run) often disagree: a 35% chance can come with 0.0 mm, and
+// amounts under 0.05 mm round to 0.0. Show "trace" for those instead of a
+// misleading zero when precipitation is actually possible.
+function formatPrecip(mm, chance) {
+  if (!isNum(mm)) return '—';
+  const roundsToZero = state.unit === 'F' ? mm / 25.4 < 0.005 : mm < 0.05;
+  if (mm > 0 && roundsToZero) return 'trace';
+  if (mm === 0 && isNum(chance) && chance >= 20) return 'trace possible';
+  return state.unit === 'F' ? (mm / 25.4).toFixed(2) + ' in' : mm.toFixed(1) + ' mm';
+}
 function formatPressure(hpa) { return isNum(hpa) ? (state.unit === 'F' ? (hpa * 0.02953).toFixed(2) + ' inHg' : Math.round(hpa) + ' hPa') : '—'; }
 function formatVisibility(m) {
   if (m == null) return '—';
@@ -914,7 +924,7 @@ function renderChart(metric, { animate = true } = {}) {
         { name: 'Chance of snow', color: '#f2f7fd', data: cd.snowChance, stack: true, hideWhenZero: true },
       ],
       extraRows: [
-        { name: 'Precipitation', color: '#8fd0ff', data: cd.precipMm, format: (v) => (v == null ? '—' : `${v.toFixed(1)} mm`) },
+        { name: 'Precipitation', color: '#8fd0ff', data: cd.precipMm, format: (v, i) => formatPrecip(v, cd.pop[i]) },
       ],
       gridColor: 'rgba(255,255,255,0.5)', textColor: '#ffffff',
     };
@@ -1478,7 +1488,7 @@ function chartTooltipRows(config, metric, index) {
   return config.series
     .filter((s) => !(s.hideWhenZero && !(s.data[index] > 0)))
     .map((s) => row((s.barColors && s.barColors[index]) || s.color, s.name, chartValueLabel(metric, s.data[index])))
-    .concat((config.extraRows || []).map((r) => row(r.color, r.name, r.format(r.data[index]))))
+    .concat((config.extraRows || []).map((r) => row(r.color, r.name, r.format(r.data[index], index))))
     .join('');
 }
 
