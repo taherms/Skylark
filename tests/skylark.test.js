@@ -149,6 +149,34 @@ async function appTests() {
   await sleep(20);
   check('demo not refreshed', demoFetch === false);
 
+  // Demo preset coverage: night, freezing rain, poor air
+  check('preset ids unique', new Set(DEMO_WEATHER_PRESETS.map((p) => p.id)).size === DEMO_WEATHER_PRESETS.length);
+  check('every preset payload has 48h series', DEMO_WEATHER_PRESETS.every((p) => {
+    const q = makeDemoWeatherPayload(p);
+    return q.hourly.time.length === 48 && q.hourly.temperature_2m.length === 48 && q.hourly.is_day.length === 48;
+  }));
+  const nightPreset = DEMO_WEATHER_PRESETS.find((p) => p.id === 'night-clear');
+  const nightPayload = makeDemoWeatherPayload(nightPreset);
+  check('night preset payload is night', nightPayload.current.is_day === 0 && nightPayload.hourly.is_day[0] === 0 && nightPayload.hourly.is_day[12] === 1);
+  check('night preset sun/moon straddle now', Date.parse(nightPayload.daily.sunrise[0]) > Date.now()
+    && Date.parse(nightPayload.daily.sunset[0]) < Date.now()
+    && Date.parse(nightPayload.daily.moonrise[0]) < Date.now()
+    && Date.parse(nightPayload.daily.moonset[0]) > Date.now());
+  loadDemoWeatherPreset('night-clear', 'Lab');
+  check('night preset uses aurora-testable latitude', state.lat === 64.8378 && state.lon === -147.7164);
+  const nightAurora = auroraHourly(state.rawWeather, state.rawKp, 0, 24);
+  check('night preset Kp needed is reachable', nightAurora.needed <= 4);
+  check('night preset has dark hours with aurora chance', nightAurora.hours.some((h) => h.dark && h.chance > 0));
+  check('day presets keep 0,0 coordinates', (() => { loadDemoWeatherPreset('warm-clear', 'Lab'); return state.lat === 0 && state.lon === 0; })());
+  loadDemoWeatherPreset('freezing-rain', 'Lab');
+  check('freezing rain demo alert is red', state.alerts.length === 1 && state.alerts[0].level === 'red' && state.alerts[0].id === 'demo-freezing-rain');
+  check('freezing rain category is rain', weatherCodeInfo(66).category === 'rain' && weatherCodeInfo(66).label === 'Freezing rain');
+  loadDemoWeatherPreset('storm-windy', 'Lab');
+  check('storm demo alert preserved', state.alerts.length === 1 && state.alerts[0].level === 'orange' && state.alerts[0].id === 'demo-storm-windy');
+  loadDemoWeatherPreset('poor-air', 'Lab');
+  check('poor-air AQI is Unhealthy', aqiCategory(state.rawAqi.current.us_aqi).label === 'Unhealthy');
+  check('poor-air UV is Extreme', uvCategory(11) === 'Extreme');
+
   // Enter-key submit choice
   const londons = [
     { name: 'London', admin1: 'England', country: 'United Kingdom' },
