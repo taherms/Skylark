@@ -386,10 +386,23 @@ const DEMO_WEATHER_PRESETS = [
   { id: 'warm-clear', label: 'Warm + clear', weatherCode: 1, category: 'clear', temp: 28, feelsLike: 29, windKph: 12, humidity: 38, precip: 0, uv: 7, visibility: 14000, aqi: 36 },
   { id: 'rainy-mild', label: 'Rainy + mild', weatherCode: 61, category: 'rain', temp: 14, feelsLike: 13, windKph: 23, humidity: 76, precip: 3.2, uv: 2, visibility: 7000, aqi: 82 },
   { id: 'snow-cold', label: 'Snow + below freezing', weatherCode: 71, category: 'snow', temp: -4, feelsLike: -9, windKph: 18, humidity: 81, precip: 2.6, uv: 0, visibility: 4200, aqi: 58 },
-  { id: 'storm-windy', label: 'Storm + windy', weatherCode: 95, category: 'storm', temp: 18, feelsLike: 15, windKph: 42, humidity: 70, precip: 8.5, uv: 3, visibility: 3200, aqi: 92 },
+  { id: 'storm-windy', label: 'Storm + windy', weatherCode: 95, category: 'storm', temp: 18, feelsLike: 15, windKph: 42, humidity: 70, precip: 8.5, uv: 3, visibility: 3200, aqi: 92,
+    alert: { title: 'Severe thunderstorm warning', level: 'orange',
+      description: 'Thunderstorms capable of damaging wind gusts near 90 km/h and heavy rain are moving through the area.',
+      instruction: 'Move indoors and away from windows. Secure loose objects outdoors.' } },
   { id: 'fog-cool', label: 'Fog + cool', weatherCode: 45, category: 'fog', temp: 6, feelsLike: 4, windKph: 9, humidity: 88, precip: 0, uv: 1, visibility: 1800, aqi: 44 },
   { id: 'hot-clear', label: 'Hot + clear', weatherCode: 0, category: 'clear', temp: 33, feelsLike: 35, windKph: 10, humidity: 30, precip: 0, uv: 10, visibility: 16000, aqi: 48 },
   { id: 'cold-clear', label: 'Cold + clear', weatherCode: 1, category: 'clear', temp: -8, feelsLike: -14, windKph: 16, humidity: 62, precip: 0, uv: 1, visibility: 9000, aqi: 62 },
+  // Night preset: isDay false drives the night sky, moon arc, stars and
+  // aurora dark hours; the Fairbanks coordinates put the Kp needed for a
+  // horizon view within reach of the demo Kp series (at 0,0 it is 9+, so
+  // the aurora chance could never leave 0 in demo mode).
+  { id: 'night-clear', label: 'Clear night + aurora', weatherCode: 0, category: 'clear', temp: 2, feelsLike: -1, windKph: 8, humidity: 70, precip: 0, uv: 0, visibility: 15000, aqi: 30, isDay: false, lat: 64.8378, lon: -147.7164 },
+  { id: 'freezing-rain', label: 'Freezing rain + ice', weatherCode: 66, category: 'rain', temp: -1, feelsLike: -5, windKph: 20, humidity: 92, precip: 4.0, uv: 0, visibility: 3000, aqi: 55,
+    alert: { title: 'Freezing rain warning', level: 'red',
+      description: 'Freezing rain is expected to coat roads, sidewalks and power lines with ice, making travel hazardous.',
+      instruction: 'Postpone non-essential travel. Watch for falling branches and wires; never touch a downed line.' } },
+  { id: 'poor-air', label: 'Hot + poor air', weatherCode: 1, category: 'clear', temp: 31, feelsLike: 34, windKph: 6, humidity: 45, precip: 0, uv: 11, visibility: 6000, aqi: 172 },
 ];
 
 function makeDemoWeatherPayload(preset) {
@@ -412,14 +425,18 @@ function makeDemoWeatherPayload(preset) {
   const dailyMin = Math.min(...hourlyTemperatures);
   // Straddle "now" (rather than starting in the future) so the demo sun shows
   // up mid-arc immediately instead of failing the rise/set check and hiding.
-  const sunrise = new Date(now.getTime() - 5 * 60 * 60 * 1000).toISOString();
-  const sunset = new Date(now.getTime() + 7 * 60 * 60 * 1000).toISOString();
-  const moonrise = new Date(now.getTime() + 14 * 60 * 60 * 1000).toISOString();
-  const moonset = new Date(now.getTime() + 26 * 60 * 60 * 1000).toISOString();
+  // Night presets straddle the moon instead: sunset already past, sunrise
+  // still ahead, moon mid-arc — matching the hourly is_day cycle below
+  // (night for the first 10 hours, then alternating 12-hour blocks).
+  const night = preset.isDay === false;
+  const sunrise = new Date(now.getTime() + (night ? 10 : -5) * 60 * 60 * 1000).toISOString();
+  const sunset = new Date(now.getTime() + (night ? -2 : 7) * 60 * 60 * 1000).toISOString();
+  const moonrise = new Date(now.getTime() + (night ? -4 : 14) * 60 * 60 * 1000).toISOString();
+  const moonset = new Date(now.getTime() + (night ? 8 : 26) * 60 * 60 * 1000).toISOString();
 
   return {
-    latitude: 0,
-    longitude: 0,
+    latitude: preset.lat ?? 0,
+    longitude: preset.lon ?? 0,
     current: {
       time: now.toISOString(),
       temperature_2m: preset.temp,
@@ -432,7 +449,7 @@ function makeDemoWeatherPayload(preset) {
       wind_speed_10m: preset.windKph,
       wind_direction_10m: 180,
       wind_gusts_10m: preset.windKph * 1.5,
-      is_day: 1,
+      is_day: night ? 0 : 1,
     },
     hourly: {
       time: times,
@@ -450,7 +467,9 @@ function makeDemoWeatherPayload(preset) {
       uv_index: hourlyUv,
       visibility: hourlyVisibility,
       cloud_cover: hourlyCloud,
-      is_day: Array.from({ length: 48 }, (_, i) => (new Date(times[i]).getUTCHours() >= 6 && new Date(times[i]).getUTCHours() < 18) ? 1 : 0),
+      is_day: Array.from({ length: 48 }, (_, i) => night
+        ? ((((i + 20) % 24) >= 6 && ((i + 20) % 24) < 18) ? 1 : 0)
+        : ((new Date(times[i]).getUTCHours() >= 6 && new Date(times[i]).getUTCHours() < 18) ? 1 : 0)),
     },
     daily: {
       temperature_2m_max: [dailyMax],
@@ -510,24 +529,23 @@ function formatPlaceLabel(r) {
 function loadDemoWeatherPreset(modeId, label) {
   const preset = DEMO_WEATHER_PRESETS.find((item) => item.id === modeId) || DEMO_WEATHER_PRESETS[0];
   // Demo data must not be overwritten by the auto-refresh loop (which would
-  // otherwise fetch real weather for lat/lon 0,0 after two minutes), and any
-  // real load still in flight is superseded.
+  // otherwise fetch real weather for the preset's coordinates after two
+  // minutes), and any real load still in flight is superseded.
   loadSeq++;
   state.loadInFlight = false;
   state.isDemo = true;
   state.refreshFailures = 0;
   const payload = makeDemoWeatherPayload(preset);
-  state.lat = 0;
-  state.lon = 0;
+  state.lat = preset.lat ?? 0;
+  state.lon = preset.lon ?? 0;
   state.placeName = label || `Skylark Weather Lab — ${preset.label}`;
   state.rawWeather = payload;
   state.selectedTime = null;
   state.openAlerts.clear();
-  state.alerts = preset.category === 'storm' ? [{
-    id: 'demo-storm', title: 'Severe thunderstorm warning', level: 'orange', area: 'Skylark Weather Lab',
-    source: 'Demo data', start: new Date().toISOString(), end: new Date(Date.now() + 4 * 3600000).toISOString(),
-    description: 'Thunderstorms capable of damaging wind gusts near 90 km/h and heavy rain are moving through the area.',
-    instruction: 'Move indoors and away from windows. Secure loose objects outdoors.',
+  state.alerts = preset.alert ? [{
+    id: `demo-${preset.id}`, area: 'Skylark Weather Lab', source: 'Demo data',
+    start: new Date().toISOString(), end: new Date(Date.now() + 4 * 3600000).toISOString(),
+    ...preset.alert,
   }] : [];
   const blockStart = Math.floor(Date.now() / (3 * 3600000)) * 3 * 3600000;
   state.rawKp = Array.from({ length: 20 }, (_, i) => ({ t: blockStart + i * 3 * 3600000, kp: Math.max(0, 3 + Math.sin(i / 2) * 2.5), predicted: true }));
