@@ -11,7 +11,7 @@
 
 const state = {
   unit: 'C',
-  lat: null, lon: null, placeName: '',
+  lat: null, lon: null, placeName: '', countryCode: '', modelLabel: '',
   rawWeather: null, rawAqi: null, rawKp: null, alerts: [], openAlerts: new Set(),
   chartData: null, activeMetric: 'temp', selectedHour: 0, selectedTime: null,
   chartConfig: null,
@@ -174,20 +174,82 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = FETCH_TIMEOUT_MS)
   }
 }
 
-async function fetchWeather(lat, lon) {
-  const params = new URLSearchParams({
-    latitude: lat, longitude: lon,
-    current: ['temperature_2m', 'relative_humidity_2m', 'apparent_temperature', 'is_day', 'precipitation',
-      'weather_code', 'cloud_cover', 'pressure_msl', 'wind_speed_10m', 'wind_direction_10m', 'wind_gusts_10m'].join(','),
-    hourly: ['temperature_2m', 'apparent_temperature', 'precipitation_probability', 'precipitation', 'rain', 'showers',
-      'snowfall', 'weather_code', 'relative_humidity_2m', 'wind_speed_10m', 'wind_gusts_10m', 'uv_index', 'visibility',
-      'cloud_cover', 'is_day'].join(','),
-    daily: ['temperature_2m_max', 'temperature_2m_min', 'uv_index_max', 'precipitation_probability_max', 'precipitation_sum', 'sunrise', 'sunset', 'moonrise', 'moonset', 'moon_phase'].join(','),
-    timezone: 'auto', forecast_days: '3', wind_speed_unit: 'kmh',
-  });
-  const res = await fetchWithTimeout(`https://api.open-meteo.com/v1/forecast?${params.toString()}`);
-  if (!res.ok) throw new Error('weather_fetch_failed');
-  return normalizeWeatherPayload(await res.json());
+// Pick the forecast model that is most accurate for the location's country.
+// Open-Meteo's default "best_match" chooses by resolution/availability and
+// can pick a foreign model (e.g. US GFS for Canada, which undercalls snow
+// chances). Regional models are verified against the national service.
+const MODEL_BY_COUNTRY = {
+  CA: ['gem_seamless', 'Environment Canada GEM'],
+  US: ['gfs_seamless', 'NOAA GFS'],
+  GB: ['ukmo_seamless', 'UK Met Office'],
+  IE: ['ukmo_seamless', 'UK Met Office'],
+  DE: ['icon_seamless', 'DWD ICON'], AT: ['icon_seamless', 'DWD ICON'],
+  CH: ['icon_seamless', 'DWD ICON'], PL: ['icon_seamless', 'DWD ICON'],
+  FR: ['meteofrance_seamless', 'Météo-France'],
+  DK: ['dmi_seamless', 'DMI'], NO: ['metno_seamless', 'MET Norway'],
+  SE: ['metno_seamless', 'MET Norway'], FI: ['metno_seamless', 'MET Norway'],
+  NL: ['knmi_seamless', 'KNMI'], BE: ['knmi_seamless', 'KNMI'],
+  CZ: ['chmi_aladin_seamless', 'ČHMÚ ALADIN'], SK: ['chmi_aladin_seamless', 'ČHMÚ ALADIN'],
+  JP: ['jma_seamless', 'JMA'],
+};
+function pickModel(countryCode) {
+  const hit = MODEL_BY_COUNTRY[String(countryCode || '').toUpperCase()];
+  return hit ? { id: hit[0], label: hit[1] } : { id: 'best_match', label: 'Open-Meteo best match' };
+}
+
+// Regional models omit some series (UV, visibility, sometimes PoP). Fill any
+// null reading in the primary payload from the best_match payload so no
+// panel renders blank; real regional readings are never overwritten.
+function mergeWeatherPayloads(primary, fallback) {
+  if (!primary || !fallback) return primary || fallback;
+  const fill = (a, b) => {
+    if (!a || !b) return;
+    Object.keys(b).forEach((key) => {
+      if (Array.isArray(b[key])) {
+        if (!Array.isArray(a[key])) { a[key] = b[key]; return; }
+        a[key] = a[key].map((v, i) => (v == null ? (b[key][i] ?? null) : v));
+      } else if (a[key] == null && b[key] != null) {
+        a[key] = b[key];
+      }
+    });
+  };
+  fill(primary.current, fallback.current);
+  fill(primary.hourly, fallback.hourly);
+  fill(primary.daily, fallback.daily);
+  return primary;
+}
+
+async function fetchWeather(lat, lon, countryCode) {
+  const model = pickModel(countryCode);
+  state.modelLabel = model.label;
+  const build = (modelId) => {
+    const params = new URLSearchParams({
+      latitude: lat, longitude: lon,
+      current: ['temperature_2m', 'relative_humidity_2m', 'apparent_temperature', 'is_day', 'precipitation',
+        'weather_code', 'cloud_cover', 'pressure_msl', 'wind_speed_10m', 'wind_direction_10m', 'wind_gusts_10m'].join(','),
+      hourly: ['temperature_2m', 'apparent_temperature', 'precipitation_probability', 'precipitation', 'rain', 'showers',
+        'snowfall', 'weather_code', 'relative_humidity_2m', 'wind_speed_10m', 'wind_gusts_10m', 'uv_index', 'visibility',
+        'cloud_cover', 'is_day'].join(','),
+      daily: ['temperature_2m_max', 'temperature_2m_min', 'uv_index_max', 'precipitation_probability_max', 'precipitation_sum', 'sunrise', 'sunset', 'moonrise', 'moonset', 'moon_phase'].join(','),
+      timezone: 'auto', forecast_days: '3', wind_speed_unit: 'kmh', models: modelId,
+    });
+    return fetchWithTimeout(`https://api.open-meteo.com/v1/forecast?${params.toString()}`)
+      .then((res) => { if (!res.ok) throw new Error('weather_fetch_failed'); return res.json(); });
+  };
+  if (model.id === 'best_match') return normalizeWeatherPayload(await build('best_match'));
+  const [primary, fallback] = await Promise.allSettled([build(model.id), build('best_match')]);
+  if (primary.status !== 'fulfilled') {
+    // Regional model unavailable here: best_match alone still beats an error.
+    if (fallback.status === 'fulfilled') {
+      state.modelLabel = 'Open-Meteo best match';
+      return normalizeWeatherPayload(fallback.value);
+    }
+    throw new Error('weather_fetch_failed');
+  }
+  const merged = fallback.status === 'fulfilled'
+    ? mergeWeatherPayloads(primary.value, fallback.value)
+    : primary.value;
+  return normalizeWeatherPayload(merged);
 }
 
 // Guarantee the shape render() and the charts rely on: every hourly series
@@ -496,8 +558,8 @@ async function reverseGeocodeLabel(lat, lon) {
   const data = await res.json();
   const city = data.city || data.locality || data.principalSubdivision;
   const country = data.countryName;
-  if (city && country) return `${city}, ${country}`;
-  return city || country || 'Your location';
+  const label = city && country ? `${city}, ${country}` : (city || country || 'Your location');
+  return { label, countryCode: data.countryCode || '' };
 }
 
 function formatPlaceLabel(r) {
@@ -564,6 +626,7 @@ function showState(name) {
   if (dom.hourlySection) dom.hourlySection.style.display = contentDisplay;
   if (dom.guidanceSection) dom.guidanceSection.style.display = contentDisplay;
   if (dom.appFooter) dom.appFooter.style.display = contentDisplay;
+  if (dom.modelName && state.modelLabel) dom.modelName.textContent = state.modelLabel;
 }
 
 function showNotice({ title, body, actionLabel, action }) {
@@ -607,7 +670,7 @@ async function loadLocation(lat, lon, label, options = {}) {
     dom.loadingTitle.textContent = 'Finding your sky…';
   }
   try {
-    const weatherPromise = fetchWeather(lat, lon);
+    const weatherPromise = fetchWeather(lat, lon, options.countryCode ?? state.countryCode);
     const aqiPromise = fetchAQI(lat, lon).catch(() => null);
     const kpPromise = fetchKp().catch(() => null);
     const alertsPromise = fetchAlerts(lat, lon).catch(() => null);
@@ -617,6 +680,7 @@ async function loadLocation(lat, lon, label, options = {}) {
     // On a refresh, a failed alerts fetch keeps the last list rather than hiding active warnings.
     if (alerts || !refreshOnly) state.alerts = alerts || [];
     state.lat = lat; state.lon = lon; state.placeName = label;
+    if (options.countryCode !== undefined) state.countryCode = options.countryCode;
     state.rawWeather = weatherData; state.rawAqi = aqiData;
     // Keep the last good Kp forecast if only this refresh's fetch failed.
     if (kpData || !refreshOnly) state.rawKp = kpData;
@@ -681,10 +745,11 @@ function useMyLocation() {
     async (pos) => {
       const { latitude: lat, longitude: lon } = pos.coords;
       let label = 'Your location';
-      try { label = await reverseGeocodeLabel(lat, lon); } catch (_) {}
+      let countryCode = '';
+      try { ({ label, countryCode } = await reverseGeocodeLabel(lat, lon)); } catch (_) {}
       setLocateBusy(false);
-      saveLastLocation({ lat, lon, label });
-      loadLocation(lat, lon, label);
+      saveLastLocation({ lat, lon, label, countryCode });
+      loadLocation(lat, lon, label, { countryCode });
     },
     (err) => {
       setLocateBusy(false);
@@ -714,8 +779,9 @@ function selectResult(r) {
   }
 
   const label = formatPlaceLabel(r);
-  saveLastLocation({ lat: r.latitude, lon: r.longitude, label });
-  loadLocation(r.latitude, r.longitude, label);
+  const countryCode = r.country_code || '';
+  saveLastLocation({ lat: r.latitude, lon: r.longitude, label, countryCode });
+  loadLocation(r.latitude, r.longitude, label, { countryCode });
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1334,7 +1400,7 @@ function cacheDom() {
     hero: byId('hero'), hourlySection: byId('hourly-section'), guidanceSection: byId('guidance-section'), appFooter: byId('app-footer'),
     heroLocation: byId('hero-location'), heroUpdated: byId('hero-updated'),
     tempValue: byId('temp-value'), tempUnitLabel: byId('temp-unit-label'), conditionLabel: byId('condition-label'),
-    feelsLike: byId('feels-like'), hiTemp: byId('hi-temp'), loTemp: byId('lo-temp'), appVersion: byId('app-version'),
+    feelsLike: byId('feels-like'), hiTemp: byId('hi-temp'), loTemp: byId('lo-temp'), appVersion: byId('app-version'), modelName: byId('model-name'),
     chipPrecip: byId('chip-precip'), chipPrecipSub: byId('chip-precip-sub'),
     chipWind: byId('chip-wind'), chipWindSub: byId('chip-wind-sub'), chipGust: byId('chip-gust'),
     chipHumidity: byId('chip-humidity'), chipAqi: byId('chip-aqi'), chipAqiSub: byId('chip-aqi-sub'), aqiDot: byId('aqi-dot'),
@@ -1529,7 +1595,7 @@ function bootstrapLocation() {
 
   const saved = loadLastLocation();
   if (saved && typeof saved.lat === 'number' && typeof saved.lon === 'number') {
-    loadLocation(saved.lat, saved.lon, saved.label || 'Your location');
+    loadLocation(saved.lat, saved.lon, saved.label || 'Your location', { countryCode: saved.countryCode || '' });
     return;
   }
   showNotice({

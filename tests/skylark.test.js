@@ -262,6 +262,17 @@ async function appTests() {
   check('measurable amount unchanged', formatPrecip(2.5, 90) === '2.5 mm' && formatPrecip(0.1, 50) === '0.1 mm');
   check('missing amount stays dash', formatPrecip(null, 90) === '—');
 
+  // Location-based model selection
+  check('Canada picks Environment Canada GEM', pickModel('CA').id === 'gem_seamless');
+  check('lowercase country code works', pickModel('ca').id === 'gem_seamless');
+  check('US picks GFS, UK picks Met Office', pickModel('US').id === 'gfs_seamless' && pickModel('GB').id === 'ukmo_seamless');
+  check('unmapped country falls back to best_match', pickModel('IN').id === 'best_match' && pickModel('').id === 'best_match' && pickModel(undefined).id === 'best_match');
+  const merged = mergeWeatherPayloads(
+    { current: { temperature_2m: -1, uv: null }, hourly: { temperature_2m: [-1, null], uv_index: [null, null] }, daily: { sunrise: [null] } },
+    { current: { temperature_2m: 5, uv: 2 }, hourly: { temperature_2m: [5, 6], uv_index: [1, 2] }, daily: { sunrise: ['2026-12-19T07:47'] } });
+  check('merge keeps regional readings', merged.current.temperature_2m === -1 && merged.hourly.temperature_2m[0] === -1);
+  check('merge fills null series from fallback', merged.hourly.uv_index[1] === 2 && merged.hourly.temperature_2m[1] === 6 && merged.daily.sunrise[0] === '2026-12-19T07:47');
+
   // Kp parsing tolerates a Z suffix
   globalThis.fetch = async () => okJson([{ time_tag: '2026-12-04T00:00:00Z', kp: 3.5, observed: 'predicted' }]);
   const kp = await fetchKp();
